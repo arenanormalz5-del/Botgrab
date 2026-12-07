@@ -1,0 +1,42 @@
+name: Build GrabBot Dylib
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Compile GrabBot.dylib (arm64)
+        run: |
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun -sdk iphoneos clang \
+            -arch arm64 \
+            -isysroot "$SDK_PATH" \
+            -miphoneos-version-min=15.0 \
+            -dynamiclib \
+            -fobjc-arc \
+            -O2 \
+            -Wall -Wextra -Wno-unused-parameter \
+            -install_name @executable_path/Frameworks/GrabBot.dylib \
+            -framework Foundation \
+            -framework UIKit \
+            -framework CoreGraphics \
+            -framework QuartzCore \
+            GrabBot.m \
+            -o GrabBot.dylib
+          codesign -f -s - GrabBot.dylib
+          file GrabBot.dylib
+          codesign -dv GrabBot.dylib
+
+      - name: Upload GrabBot.dylib Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GrabBot-arm64
+          path: GrabBot.dylib

@@ -1,13 +1,23 @@
 name: Build GrabBot Dylib
 
 on:
-  workflow_dispatch:
   push:
     branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'macOS Runner'
+        required: false
+        default: 'macos-latest'
+        type: choice
+        options:
+          - macos-latest
+          - macos-15
+          - macos-26
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: ${{ github.event.inputs.runner || 'macos-latest' }}
     timeout-minutes: 5
     steps:
       - name: Checkout code
@@ -33,6 +43,7 @@ jobs:
             -o GrabBot.dylib
           codesign -f -s - GrabBot.dylib
           file GrabBot.dylib
+          otool -L GrabBot.dylib
           codesign -dv GrabBot.dylib
 
       - name: Upload GrabBot.dylib Artifact

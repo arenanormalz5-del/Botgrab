@@ -7,12 +7,28 @@
 #import <string.h>
 #import <math.h>
 
+#pragma mark - Exact Grab Accessibility Identifiers (Verified from Dump)
+
+static NSString * const kAIDCheckoutPage       = @"food_basket_page_view";
+static NSString * const kAIDCheckoutPromoRow   = @"food_basket_promo_view_identifier";
+static NSString * const kAIDCheckoutPromoTitle = @"food_basket_promo_view_title_identifier";
+static NSString * const kAIDCheckoutTotalPrice = @"food_basket_totalPrice_label";
+static NSString * const kAIDCheckoutPlaceOrder = @"food_basket_place_order_button";
+
+static NSString * const kAIDPromoTopBar        = @"a11y_id_stackable_offer_list_topbarView";
+static NSString * const kAIDPromoCellPrefix    = @"a11y_id_stackable_offer_list_cell_";
+static NSString * const kAIDPromoHeading       = @"duxton_listitem_content_heading";
+static NSString * const kAIDPromoBody          = @"duxton_listitem_content_body";
+static NSString * const kAIDPromoCheckbox      = @"duxton_checkbox";
+static NSString * const kAIDPromoSearchCtrl    = @"a11y_id_stackable_offer_list_searchTextField";
+static NSString * const kAIDPromoSearchTF      = @"a11y_id_duxton_search_field_text_field_";
+
 #pragma mark - Paths & Monotonic Clock
 
 static NSString *gb_config_path(void) {
     NSArray *paths = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES);
     NSString *libDir = paths.firstObject ?: NSTemporaryDirectory();
-    return [libDir stringByAppendingPathComponent:@"Preferences/.gb_bot_v3_cfg.plist"];
+    return [libDir stringByAppendingPathComponent:@"Preferences/.gb_bot_v4_cfg.plist"];
 }
 
 static NSString *gb_log_file_path(void) {
@@ -271,6 +287,44 @@ static NSArray<UIView *> *gb_all_visible_views(void) {
     return list;
 }
 
+static UIView *gb_find_view_by_aid(NSArray<UIView *> *views, NSString *aid) {
+    // Search in reverse so topmost presented views win over background Home views
+    for (NSInteger i = (NSInteger)views.count - 1; i >= 0; i--) {
+        UIView *v = views[i];
+        if ([v.accessibilityIdentifier isEqualToString:aid]) {
+            return v;
+        }
+    }
+    return nil;
+}
+
+static UIView *gb_find_descendant_by_aid(UIView *root, NSString *aid) {
+    if (!root || root.hidden || root.alpha < 0.05) return nil;
+    if ([root.accessibilityIdentifier isEqualToString:aid]) return root;
+    for (UIView *sub in root.subviews) {
+        UIView *found = gb_find_descendant_by_aid(sub, aid);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static UIView *gb_find_interactive_descendant(UIView *root) {
+    if (!root || root.hidden || root.alpha < 0.05) return nil;
+    for (UIView *sub in root.subviews) {
+        UIView *deeper = gb_find_interactive_descendant(sub);
+        if (deeper) return deeper;
+    }
+    if ([root isKindOfClass:[UIControl class]] && ((UIControl *)root).enabled) {
+        return root;
+    }
+    for (UIGestureRecognizer *gr in root.gestureRecognizers) {
+        if ([gr isKindOfClass:[UITapGestureRecognizer class]] && gr.enabled) {
+            return root;
+        }
+    }
+    return nil;
+}
+
 static NSString *gb_label_text(UILabel *lbl) {
     if (!lbl) return @"";
     if (lbl.text.length > 0) return lbl.text;
@@ -349,6 +403,26 @@ static BOOL gb_invoke_tap_gesture(UIGestureRecognizer *gr) {
     return NO;
 }
 
+static BOOL gb_fire_control(UIControl *ctrl) {
+    if (!ctrl || !ctrl.enabled || !ctrl.userInteractionEnabled) return NO;
+    UIControlEvents evs = ctrl.allControlEvents;
+    if (evs == 0) return NO;
+
+    UIControlEvents toFire = UIControlEventTouchUpInside;
+    if (evs & UIControlEventTouchUpInside) {
+        toFire = UIControlEventTouchUpInside;
+    } else if (evs & UIControlEventPrimaryActionTriggered) {
+        toFire = UIControlEventPrimaryActionTriggered;
+    } else if (evs & UIControlEventValueChanged) {
+        toFire = UIControlEventValueChanged;
+    } else if (evs & UIControlEventTouchDown) {
+        toFire = UIControlEventTouchDown;
+    }
+    [ctrl sendActionsForControlEvents:toFire];
+    GBLog(@"  -> Fired UIControl <%@> ev=0x%lx", NSStringFromClass([ctrl class]), (unsigned long)toFire);
+    return YES;
+}
+
 static BOOL gb_trigger_tap_on_view(UIView *target, NSString *tag) {
     if (!target || !target.window) {
         GBLog(@"TAP FAIL [%@]: nil target/window", tag);
@@ -358,18 +432,13 @@ static BOOL gb_trigger_tap_on_view(UIView *target, NSString *tag) {
     UIWindow *win = target.window;
     CGRect rect = [target convertRect:target.bounds toView:win];
     CGPoint pt = CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect));
-    GBLog(@"TAP [%@] <%@> @ (%.1f, %.1f)", tag, NSStringFromClass([target class]), pt.x, pt.y);
+    GBLog(@"TAP [%@] <%@> aid='%@' @ (%.1f, %.1f)", tag, NSStringFromClass([target class]), target.accessibilityIdentifier ?: @"", pt.x, pt.y);
 
-    // Layer 1: Walk superview chain
+    // Layer 1: Check target and superview chain
     UIView *cur = target;
     while (cur) {
         if ([cur isKindOfClass:[UIControl class]]) {
-            UIControl *ctrl = (UIControl *)cur;
-            if (ctrl.enabled && ctrl.userInteractionEnabled) {
-                [ctrl sendActionsForControlEvents:UIControlEventTouchUpInside];
-                GBLog(@"  -> Fired UIControlEventTouchUpInside on <%@>", NSStringFromClass([ctrl class]));
-                return YES;
-            }
+            if (gb_fire_control((UIControl *)cur)) return YES;
         }
 
         for (UIGestureRecognizer *gr in cur.gestureRecognizers) {
@@ -415,10 +484,8 @@ static BOOL gb_trigger_tap_on_view(UIView *target, NSString *tag) {
     if (hit && hit != target) {
         UIView *hc = hit;
         while (hc) {
-            if ([hc isKindOfClass:[UIControl class]] && ((UIControl *)hc).enabled) {
-                [(UIControl *)hc sendActionsForControlEvents:UIControlEventTouchUpInside];
-                GBLog(@"  -> Fired hitTest UIControl <%@>", NSStringFromClass([hc class]));
-                return YES;
+            if ([hc isKindOfClass:[UIControl class]]) {
+                if (gb_fire_control((UIControl *)hc)) return YES;
             }
             for (UIGestureRecognizer *gr in hc.gestureRecognizers) {
                 if ([gr isKindOfClass:[UITapGestureRecognizer class]] && gr.enabled) {
@@ -475,54 +542,7 @@ static UIViewController *gb_topmost_vc(void) {
     return nil;
 }
 
-#pragma mark - Grab Screen Detectors & Actions
-
-static double gb_parse_baht_string(NSString *raw) {
-    if (!raw || raw.length == 0) return -1.0;
-    NSString *clean = [raw stringByReplacingOccurrencesOfString:@"," withString:@""];
-    clean = [clean stringByReplacingOccurrencesOfString:@" " withString:@""];
-    NSRange bahtRange = [clean rangeOfString:@"฿"];
-    if (bahtRange.location != NSNotFound) {
-        clean = [clean substringFromIndex:bahtRange.location + 1];
-    }
-    NSScanner *sc = [NSScanner scannerWithString:clean];
-    double val = -1.0;
-    if ([sc scanDouble:&val] && val >= 0.0 && val < 200000.0) {
-        return val;
-    }
-    return -1.0;
-}
-
-static double gb_read_checkout_total_price(void) {
-    NSArray<UIView *> *views = gb_all_visible_views();
-    double bestPrice = -1.0;
-    CGFloat bestFontSize = -1.0;
-
-    for (UIView *v in views) {
-        if (![v isKindOfClass:[UILabel class]]) continue;
-        UILabel *lbl = (UILabel *)v;
-        if (gb_label_is_strikethrough(lbl)) continue;
-
-        NSString *txt = gb_label_text(lbl);
-        if (![txt containsString:@"฿"]) continue;
-
-        UIWindow *win = lbl.window;
-        if (!win) continue;
-        CGRect r = [lbl convertRect:lbl.bounds toView:win];
-        if (r.origin.y > win.bounds.size.height * 0.78 && r.origin.x < win.bounds.size.width * 0.50) {
-            if (gb_color_is_greyed_out(lbl.textColor)) continue;
-            double p = gb_parse_baht_string(txt);
-            if (p >= 0.0) {
-                CGFloat fs = lbl.font ? lbl.font.pointSize : 14.0;
-                if (fs > bestFontSize || (fabs(fs - bestFontSize) < 0.5 && (bestPrice < 0 || p < bestPrice))) {
-                    bestFontSize = fs;
-                    bestPrice = p;
-                }
-            }
-        }
-    }
-    return bestPrice;
-}
+#pragma mark - Exact-ID Grab Screen Detectors & Actions
 
 static NSString *gb_collect_descendant_text(UIView *root) {
     if (!root || !root.window) return @"";
@@ -541,113 +561,131 @@ static NSString *gb_collect_descendant_text(UIView *root) {
     return [parts componentsJoinedByString:@" "];
 }
 
-static UIView *gb_find_green_cta_button(NSString **outTitle) {
-    NSArray<UIView *> *views = gb_all_visible_views();
-    UIView *best = nil;
-    NSString *bestTitle = @"";
-
-    for (UIView *v in views) {
-        UIWindow *win = v.window;
-        if (!win) continue;
-        CGRect r = [v convertRect:v.bounds toView:win];
-        if (r.origin.y > win.bounds.size.height * 0.79 &&
-            r.origin.x > win.bounds.size.width * 0.40 &&
-            r.size.width >= 100 && r.size.height >= 36) {
-            if (gb_color_is_green(v.backgroundColor)) {
-                best = v;
-                bestTitle = gb_collect_descendant_text(v);
-                break;
-            }
-        }
+static double gb_parse_baht_string(NSString *raw) {
+    if (!raw || raw.length == 0) return -1.0;
+    NSString *clean = [raw stringByReplacingOccurrencesOfString:@"," withString:@""];
+    clean = [clean stringByReplacingOccurrencesOfString:@" " withString:@""];
+    NSRange bahtRange = [clean rangeOfString:@"฿"];
+    if (bahtRange.location != NSNotFound) {
+        clean = [clean substringFromIndex:bahtRange.location + 1];
     }
-
-    if (!best) {
-        for (UIView *v in views) {
-            if (![v isKindOfClass:[UILabel class]]) continue;
-            NSString *t = gb_label_text((UILabel *)v);
-            if ([t containsString:@"สั่งซื้อ"] || [t containsString:@"ตรวจสอบที่อยู่"] ||
-                [t containsString:@"Place Order"] || [t containsString:@"Order"]) {
-                UIWindow *win = v.window;
-                CGRect r = [v convertRect:v.bounds toView:win];
-                if (r.origin.y > win.bounds.size.height * 0.79 && r.origin.x > win.bounds.size.width * 0.35) {
-                    best = v;
-                    bestTitle = t;
-                    break;
-                }
-            }
-        }
+    NSScanner *sc = [NSScanner scannerWithString:clean];
+    double val = -1.0;
+    if ([sc scanDouble:&val] && val >= 0.0 && val < 200000.0) {
+        return val;
     }
-
-    if (outTitle) *outTitle = bestTitle ?: @"";
-    return best;
+    return -1.0;
 }
 
 static BOOL gb_is_on_promo_screen(void) {
-    for (UIView *v in gb_all_visible_views()) {
-        if ([v isKindOfClass:[UILabel class]] || [v isKindOfClass:[UITextField class]]) {
-            NSString *t = [v isKindOfClass:[UILabel class]] ? gb_label_text((UILabel *)v) : (((UITextField *)v).placeholder ?: @"");
-            if ([t isEqualToString:@"โปรโมชัน"] || [t containsString:@"กรอกรหัสโปรโมชัน"] ||
-                [t isEqualToString:@"Offers"] || [t containsString:@"Enter promo"]) {
-                UIWindow *win = v.window;
-                CGRect r = [v convertRect:v.bounds toView:win];
-                if (r.origin.y < win.bounds.size.height * 0.28) {
-                    return YES;
-                }
-            }
-        }
+    UIViewController *top = gb_topmost_vc();
+    if (top && [NSStringFromClass([top class]) containsString:@"OfferList"]) {
+        return YES;
     }
-    return NO;
+    NSArray<UIView *> *views = gb_all_visible_views();
+    return (gb_find_view_by_aid(views, kAIDPromoTopBar) != nil ||
+            gb_find_view_by_aid(views, kAIDPromoSearchCtrl) != nil);
 }
 
 static BOOL gb_is_on_checkout_screen(void) {
     if (gb_is_on_promo_screen()) return NO;
-    for (UIView *v in gb_all_visible_views()) {
+    NSArray<UIView *> *views = gb_all_visible_views();
+    return (gb_find_view_by_aid(views, kAIDCheckoutPage) != nil ||
+            gb_find_view_by_aid(views, kAIDCheckoutPlaceOrder) != nil);
+}
+
+static double gb_read_checkout_total_price(void) {
+    if (gb_is_on_promo_screen()) return -1.0;
+    NSArray<UIView *> *views = gb_all_visible_views();
+
+    // Primary: Exact Grab ID (food_basket_totalPrice_label)
+    UIView *exact = gb_find_view_by_aid(views, kAIDCheckoutTotalPrice);
+    if ([exact isKindOfClass:[UILabel class]]) {
+        double p = gb_parse_baht_string(gb_label_text((UILabel *)exact));
+        if (p >= 0.0) return p;
+    }
+
+    // Fallback: Bottom-left non-strikethrough Baht label
+    for (NSInteger i = (NSInteger)views.count - 1; i >= 0; i--) {
+        UIView *v = views[i];
         if (![v isKindOfClass:[UILabel class]]) continue;
-        NSString *t = gb_label_text((UILabel *)v);
-        if ([t containsString:@"ใช้โปรโมชัน"] || [t containsString:@"รายละเอียดการชำระเงิน"] ||
-            [t isEqualToString:@"ดูรายละเอียด"]) {
-            return YES;
+        UILabel *lbl = (UILabel *)v;
+        if (gb_label_is_strikethrough(lbl)) continue;
+        NSString *txt = gb_label_text(lbl);
+        if (![txt containsString:@"฿"]) continue;
+        UIWindow *win = lbl.window;
+        CGRect r = [lbl convertRect:lbl.bounds toView:win];
+        if (r.origin.y > win.bounds.size.height * 0.78 && r.origin.x < win.bounds.size.width * 0.45) {
+            double p = gb_parse_baht_string(txt);
+            if (p >= 0.0) return p;
         }
     }
-    return (gb_read_checkout_total_price() >= 0.0);
+    return -1.0;
+}
+
+static UIView *gb_find_checkout_place_order_button(NSString **outTitle) {
+    NSArray<UIView *> *views = gb_all_visible_views();
+    UIView *exact = gb_find_view_by_aid(views, kAIDCheckoutPlaceOrder);
+    if (exact) {
+        if (outTitle) *outTitle = gb_collect_descendant_text(exact);
+        return exact;
+    }
+    if (outTitle) *outTitle = @"";
+    return nil;
+}
+
+static UIView *gb_find_promo_bottom_apply_button(NSString **outTitle) {
+    NSArray<UIView *> *views = gb_all_visible_views();
+    for (NSInteger i = (NSInteger)views.count - 1; i >= 0; i--) {
+        UIView *v = views[i];
+        // Never accidentally touch Checkout's Place Order button from Promo screen
+        if ([v.accessibilityIdentifier isEqualToString:kAIDCheckoutPlaceOrder]) continue;
+        UIWindow *win = v.window;
+        if (!win) continue;
+        CGRect r = [v convertRect:v.bounds toView:win];
+        if (r.origin.y > win.bounds.size.height * 0.78 && r.size.width >= 100 && r.size.height >= 36) {
+            if (gb_color_is_green(v.backgroundColor) ||
+                ([NSStringFromClass([v class]) containsString:@"GDSButton"] && [v isKindOfClass:[UIControl class]])) {
+                if (outTitle) *outTitle = gb_collect_descendant_text(v);
+                return v;
+            }
+        }
+    }
+    if (outTitle) *outTitle = @"";
+    return nil;
 }
 
 static BOOL gb_tap_back_from_promo(void) {
     NSArray<UIView *> *views = gb_all_visible_views();
-    UIView *bestBack = nil;
-    CGFloat bestScore = 9999.0;
 
-    for (UIView *v in views) {
-        UIWindow *win = v.window;
-        if (!win) continue;
-        CGRect r = [v convertRect:v.bounds toView:win];
-        if (r.origin.x >= 0 && r.origin.x < 72 && r.origin.y >= 32 && r.origin.y < 120 &&
-            r.size.width >= 16 && r.size.width <= 68 && r.size.height >= 16 && r.size.height <= 68) {
-            BOOL interactive = ([v isKindOfClass:[UIControl class]] ||
-                                v.gestureRecognizers.count > 0 ||
-                                [v isKindOfClass:[UIImageView class]]);
-            if (interactive) {
-                CGFloat score = r.origin.x + fabs(r.origin.y - 68.0);
-                if (score < bestScore) {
-                    bestScore = score;
-                    bestBack = v;
+    // Strategy 1: Exact Back Button inside a11y_id_stackable_offer_list_topbarView (never hits Checkout X)
+    UIView *topBar = gb_find_view_by_aid(views, kAIDPromoTopBar);
+    if (topBar && topBar.window) {
+        NSMutableArray<UIView *> *barViews = [NSMutableArray array];
+        gb_collect_visible_views(topBar, topBar.window, barViews);
+        for (UIView *v in barViews) {
+            CGRect r = [v convertRect:v.bounds toView:topBar.window];
+            if (r.origin.x < 72 && r.size.width >= 20 && r.size.width <= 64) {
+                if ([v isKindOfClass:[UIControl class]] || v.gestureRecognizers.count > 0) {
+                    if (gb_trigger_tap_on_view(v, @"PromoTopBarBack")) {
+                        return YES;
+                    }
                 }
             }
         }
     }
-    if (bestBack && gb_trigger_tap_on_view(bestBack, @"BackArrow")) {
-        return YES;
-    }
 
+    // Strategy 2: Direct UINavigationController pop (0ms animation)
     for (UIWindow *w in gb_app_windows()) {
         UINavigationController *nav = gb_find_active_nav(w.rootViewController);
         if (nav && nav.viewControllers.count > 1) {
             [nav popViewControllerAnimated:NO];
-            GBLog(@"BACK -> Popped UINavigationController directly (0ms anim)");
+            GBLog(@"BACK -> Popped UINavigationController directly (0ms)");
             return YES;
         }
     }
 
+    // Strategy 3: Dismiss modal if presented modally
     UIViewController *top = gb_topmost_vc();
     if (top && top.presentingViewController) {
         [top dismissViewControllerAnimated:NO completion:nil];
@@ -655,24 +693,26 @@ static BOOL gb_tap_back_from_promo(void) {
         return YES;
     }
 
-    GBLog(@"BACK FAIL: No back control or navigation stack found");
+    GBLog(@"BACK FAIL: Could not exit Promo screen");
     return NO;
 }
 
 static BOOL gb_tap_promo_row_on_checkout(void) {
     NSArray<UIView *> *views = gb_all_visible_views();
-    for (UIView *v in views) {
-        if (![v isKindOfClass:[UILabel class]]) continue;
-        NSString *t = [gb_label_text((UILabel *)v) stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if ([t isEqualToString:@"โปรโมชัน"] || [t isEqualToString:@"Use offers"] || [t isEqualToString:@"Offers"]) {
-            UIWindow *win = v.window;
-            CGRect r = [v convertRect:v.bounds toView:win];
-            if (r.origin.y > win.bounds.size.height * 0.22 && r.origin.y < win.bounds.size.height * 0.88) {
-                return gb_trigger_tap_on_view(v, @"OpenPromoRow");
-            }
-        }
+
+    // Strategy 1: Exact Promo Row container (food_basket_promo_view_identifier)
+    UIView *row = gb_find_view_by_aid(views, kAIDCheckoutPromoRow);
+    if (row && gb_trigger_tap_on_view(row, @"ExactPromoRow")) {
+        return YES;
     }
-    GBLog(@"ERR: 'โปรโมชัน' row not visible on checkout");
+
+    // Strategy 2: Exact Promo Title label (food_basket_promo_view_title_identifier)
+    UIView *titleLbl = gb_find_view_by_aid(views, kAIDCheckoutPromoTitle);
+    if (titleLbl && gb_trigger_tap_on_view(titleLbl, @"ExactPromoTitle")) {
+        return YES;
+    }
+
+    GBLog(@"ERR: '%@' not visible on checkout", kAIDCheckoutPromoRow);
     return NO;
 }
 
@@ -688,112 +728,83 @@ static BOOL gb_text_matches_csv_list(NSString *text, NSString *csv) {
     return NO;
 }
 
-static BOOL gb_row_has_disabled_reason(UIView *labelView) {
-    UIView *container = labelView.superview;
-    while (container && ![container isKindOfClass:[UITableViewCell class]] && ![container isKindOfClass:[UICollectionViewCell class]]) {
-        if (container.bounds.size.height >= 45 && container.bounds.size.width > 240) break;
-        container = container.superview;
-    }
-    if (!container) return NO;
-    NSString *rowText = gb_collect_descendant_text(container);
-    NSArray<NSString *> *disabledHints = @[
-        @"จึงจะสามารถใช้โปรโมชันนี้ได้",
-        @"สั่งเพิ่มอีก",
-        @"โปรดเปลี่ยนวิธีการชำระเงิน",
-        @"หมดอายุ",
-        @"สิทธิ์เต็ม",
-        @"ไม่ตรงตามเงื่อนไข"
-    ];
-    for (NSString *h in disabledHints) {
-        if ([rowText containsString:h]) return YES;
-    }
-    return NO;
-}
-
-// Returns: 1 = tapped active promo, 0 = matched but disabled/grey, -1 = not loaded yet
+// Returns: 1 = tapped active promo checkbox, 0 = matched keyword but locked (no checkbox/grey), -1 = no match
 static NSInteger gb_select_active_promo(NSString *keyword, NSString *blacklistCsv) {
     NSString *kw = [keyword stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     NSArray<UIView *> *views = gb_all_visible_views();
-    BOOL sawDisabledMatch = NO;
+    BOOL sawLockedMatch = NO;
 
+    // Collect all Grab offer cells (a11y_id_stackable_offer_list_cell_...) sorted top-to-bottom
+    NSMutableArray<UIView *> *cells = [NSMutableArray array];
     for (UIView *v in views) {
-        if (![v isKindOfClass:[UILabel class]]) continue;
-        UILabel *lbl = (UILabel *)v;
-        NSString *txt = gb_label_text(lbl);
-        if (txt.length == 0) continue;
+        if ([v.accessibilityIdentifier hasPrefix:kAIDPromoCellPrefix] ||
+            [NSStringFromClass([v class]) containsString:@"StackableOfferList"]) {
+            if ([v isKindOfClass:[UITableViewCell class]]) {
+                [cells addObject:v];
+            }
+        }
+    }
 
-        UIWindow *win = lbl.window;
-        if (!win) continue;
-        CGRect r = [lbl convertRect:lbl.bounds toView:win];
-        if (r.origin.y < win.bounds.size.height * 0.16) continue;
+    [cells sortUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+        CGFloat ya = [a convertRect:a.bounds toView:a.window].origin.y;
+        CGFloat yb = [b convertRect:b.bounds toView:b.window].origin.y;
+        if (ya < yb) return NSOrderedAscending;
+        if (ya > yb) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
 
-        if (gb_text_matches_csv_list(txt, blacklistCsv)) continue;
+    for (UIView *cell in cells) {
+        UIView *headV = gb_find_descendant_by_aid(cell, kAIDPromoHeading);
+        UIView *bodyV = gb_find_descendant_by_aid(cell, kAIDPromoBody);
+        NSString *heading = [headV isKindOfClass:[UILabel class]] ? gb_label_text((UILabel *)headV) : @"";
+        NSString *body = [bodyV isKindOfClass:[UILabel class]] ? gb_label_text((UILabel *)bodyV) : @"";
+        if (heading.length == 0) continue;
+
+        if (gb_text_matches_csv_list(heading, blacklistCsv)) continue;
 
         BOOL matches = (kw.length == 0)
-            ? ([txt containsString:@"%"] || [txt containsString:@"ลด"])
-            : ([txt rangeOfString:kw options:NSCaseInsensitiveSearch].location != NSNotFound);
+            ? ([heading containsString:@"%"] || [heading containsString:@"ลด"])
+            : ([heading rangeOfString:kw options:NSCaseInsensitiveSearch].location != NSNotFound ||
+               [body rangeOfString:kw options:NSCaseInsensitiveSearch].location != NSNotFound);
         if (!matches) continue;
 
-        BOOL isDisabled = gb_color_is_greyed_out(lbl.textColor) ||
-                          (lbl.alpha < 0.72) ||
-                          (lbl.superview.alpha < 0.72) ||
-                          gb_row_has_disabled_reason(lbl);
-        if (isDisabled) {
-            sawDisabledMatch = YES;
-            GBLog(@"PROMO SKIP (LOCKED/GREY): '%@'", txt);
+        // Exact Grab rule: Unlocked offers render duxton_checkbox; locked offers do NOT!
+        UIView *checkbox = gb_find_descendant_by_aid(cell, kAIDPromoCheckbox);
+        BOOL grey = [headV isKindOfClass:[UILabel class]] && gb_color_is_greyed_out(((UILabel *)headV).textColor);
+
+        if (!checkbox || grey) {
+            sawLockedMatch = YES;
+            GBLog(@"PROMO LOCKED [%@]: '%@' (checkbox=%d grey=%d)",
+                  cell.accessibilityIdentifier ?: @"cell", heading, checkbox != nil, grey ? 1 : 0);
             continue;
         }
 
-        GBLog(@"PROMO FOUND (ACTIVE!): '%@' @ y=%.1f", txt, r.origin.y);
+        GBLog(@"PROMO UNLOCKED! [%@]: '%@' -> Tapping duxton_checkbox",
+              cell.accessibilityIdentifier ?: @"cell", heading);
 
-        UIView *checkbox = nil;
-        for (UIView *cand in views) {
-            if (!cand.window) continue;
-            CGRect cr = [cand convertRect:cand.bounds toView:win];
-            if (cr.origin.x > win.bounds.size.width * 0.76 &&
-                fabs(CGRectGetMidY(cr) - CGRectGetMidY(r)) < 44.0 &&
-                cr.size.width >= 16 && cr.size.width <= 68 &&
-                cr.size.height >= 16 && cr.size.height <= 68) {
-                if ([cand isKindOfClass:[UIControl class]] || cand.gestureRecognizers.count > 0) {
-                    checkbox = cand;
-                    break;
-                }
-            }
-        }
-
-        if (checkbox && gb_trigger_tap_on_view(checkbox, @"PromoCheckbox")) {
+        // Inside duxton_checkbox, the interactive child UIView holds the UITapGestureRecognizer
+        UIView *tapTarget = gb_find_interactive_descendant(checkbox) ?: checkbox;
+        if (gb_trigger_tap_on_view(tapTarget, @"DuxtonCheckbox")) {
             return 1;
         }
-        if (gb_trigger_tap_on_view(lbl, @"PromoRow")) {
+        if (gb_trigger_tap_on_view(cell, @"OfferCellFallback")) {
             return 1;
         }
     }
 
-    return sawDisabledMatch ? 0 : -1;
+    return sawLockedMatch ? 0 : -1;
 }
 
 static BOOL gb_inject_text_promo_code(NSString *code) {
     if (code.length == 0) return NO;
     NSArray<UIView *> *views = gb_all_visible_views();
-    UITextField *tf = nil;
 
-    for (UIView *v in views) {
-        if ([v isKindOfClass:[UITextField class]]) {
-            tf = (UITextField *)v;
-            break;
-        }
-    }
+    UIView *tfView = gb_find_view_by_aid(views, kAIDPromoSearchTF);
+    UITextField *tf = [tfView isKindOfClass:[UITextField class]] ? (UITextField *)tfView : nil;
 
     if (!tf) {
-        for (UIView *v in views) {
-            if ([v isKindOfClass:[UILabel class]]) {
-                NSString *t = gb_label_text((UILabel *)v);
-                if ([t containsString:@"กรอกรหัสโปรโมชัน"] || [t containsString:@"Enter promo"]) {
-                    gb_trigger_tap_on_view(v, @"FocusPromoInput");
-                    return NO;
-                }
-            }
-        }
+        UIView *ctrl = gb_find_view_by_aid(views, kAIDPromoSearchCtrl);
+        if (ctrl) gb_trigger_tap_on_view(ctrl, @"FocusPromoSearchCtrl");
         return NO;
     }
 
@@ -801,7 +812,7 @@ static BOOL gb_inject_text_promo_code(NSString *code) {
     tf.text = code;
     [tf sendActionsForControlEvents:UIControlEventEditingChanged];
     [[NSNotificationCenter defaultCenter] postNotificationName:UITextFieldTextDidChangeNotification object:tf];
-    GBLog(@"CODE INJECTED: '%@' into <%@>", code, NSStringFromClass([tf class]));
+    GBLog(@"CODE INJECTED: '%@' into %@", code, kAIDPromoSearchTF);
 
     for (UIView *v in views) {
         if ([v isKindOfClass:[UIButton class]] || [v isKindOfClass:[UILabel class]]) {
@@ -819,10 +830,14 @@ static BOOL gb_inject_text_promo_code(NSString *code) {
 static void gb_dump_current_screen_tree(void) {
     UIViewController *topVC = gb_topmost_vc();
     NSString *ctaTitle = @"";
-    gb_find_green_cta_button(&ctaTitle);
+    if (gb_is_on_promo_screen()) {
+        gb_find_promo_bottom_apply_button(&ctaTitle);
+    } else {
+        gb_find_checkout_place_order_button(&ctaTitle);
+    }
 
     GBLog(@"================ UI TREE DUMP START ================");
-    GBLog(@"TopVC: <%@> | OnPromo=%@ | OnCheckout=%@ | Price=฿%.2f | GreenCTA='%@'",
+    GBLog(@"TopVC: <%@> | OnPromo=%@ | OnCheckout=%@ | Price=฿%.2f | CTA='%@'",
           topVC ? NSStringFromClass([topVC class]) : @"nil",
           gb_is_on_promo_screen() ? @"YES" : @"NO",
           gb_is_on_checkout_screen() ? @"YES" : @"NO",
@@ -923,7 +938,7 @@ static NSString *gb_state_name(GBFSMState st) {
 
 @property (nonatomic, copy) NSString *targetTimeStr;
 @property (nonatomic, assign) NSInteger offsetMs;
-@property (nonatomic, assign) NSInteger botMode;          // 0 = Saved Voucher, 1 = Type Code
+@property (nonatomic, assign) NSInteger botMode;
 @property (nonatomic, copy) NSString *promoKeyword;
 @property (nonatomic, copy) NSString *blacklistCsv;
 @property (nonatomic, assign) double minDiscount;
@@ -936,6 +951,7 @@ static NSString *gb_state_name(GBFSMState st) {
 @property (nonatomic, assign) double stateEnteredMs;
 @property (nonatomic, assign) double baselinePrice;
 @property (nonatomic, assign) NSInteger retryCount;
+@property (nonatomic, assign) BOOL tappedApplyCTA;
 @property (nonatomic, strong) dispatch_source_t fsmTimer;
 
 + (instancetype)shared;
@@ -988,13 +1004,12 @@ static NSString *gb_state_name(GBFSMState st) {
         [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-28]
     ]];
 
-    // Header
     UIStackView *hdr = [[UIStackView alloc] init];
     hdr.axis = UILayoutConstraintAxisHorizontal;
     hdr.alignment = UIStackViewAlignmentCenter;
 
     UILabel *title = [[UILabel alloc] init];
-    title.text = @"GrabBot v3 Sniper";
+    title.text = @"GrabBot v4 (Exact-ID)";
     title.textColor = [UIColor colorWithRed:1.0 green:0.78 blue:0.18 alpha:1.0];
     title.font = [UIFont monospacedSystemFontOfSize:17 weight:UIFontWeightBold];
 
@@ -1008,7 +1023,6 @@ static NSString *gb_state_name(GBFSMState st) {
     [hdr addArrangedSubview:closeBtn];
     [stack addArrangedSubview:hdr];
 
-    // Live Status Banner
     UIView *bannerWrap = [[UIView alloc] init];
     bannerWrap.backgroundColor = [UIColor colorWithWhite:0.13 alpha:1.0];
     bannerWrap.layer.cornerRadius = 8;
@@ -1026,7 +1040,6 @@ static NSString *gb_state_name(GBFSMState st) {
     ]];
     [stack addArrangedSubview:bannerWrap];
 
-    // Quick Actions at Top
     UIStackView *row1 = [self makeBtnRow];
     self.btnArm = [self makeBtn:@"SAVE & ARM" color:[UIColor colorWithRed:0.12 green:0.65 blue:0.35 alpha:1.0] action:@selector(armOrStopTapped)];
     [row1 addArrangedSubview:self.btnArm];
@@ -1046,7 +1059,6 @@ static NSString *gb_state_name(GBFSMState st) {
 
     GrabBotEngine *eng = [GrabBotEngine shared];
 
-    // Mode Selector
     self.segMode = [[UISegmentedControl alloc] initWithItems:@[@"Saved Voucher (เลือกคูปอง)", @"Type Code (พิมพ์รหัส)"]];
     self.segMode.selectedSegmentIndex = eng.botMode;
     self.segMode.backgroundColor = [UIColor colorWithWhite:0.18 alpha:1.0];
@@ -1054,7 +1066,6 @@ static NSString *gb_state_name(GBFSMState st) {
     [self.segMode setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor], NSFontAttributeName: [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold]} forState:UIControlStateNormal];
     [stack addArrangedSubview:self.segMode];
 
-    // Auto-Order Toggle
     UIStackView *swRow = [[UIStackView alloc] init];
     swRow.axis = UILayoutConstraintAxisHorizontal;
     swRow.alignment = UIStackViewAlignmentCenter;
@@ -1069,7 +1080,6 @@ static NSString *gb_state_name(GBFSMState st) {
     [swRow addArrangedSubview:self.swAutoOrder];
     [stack addArrangedSubview:swRow];
 
-    // Compact 2-Column Fields
     UIStackView *timeRow = [self makeBtnRow];
     self.tfTime = [self makeFieldIn:timeRow label:@"Target (HH:mm:ss)" value:eng.targetTimeStr kb:UIKeyboardTypeNumbersAndPunctuation];
     self.tfOffset = [self makeFieldIn:timeRow label:@"Offset (ms)" value:[NSString stringWithFormat:@"%ld", (long)eng.offsetMs] kb:UIKeyboardTypeNumbersAndPunctuation];
@@ -1084,7 +1094,6 @@ static NSString *gb_state_name(GBFSMState st) {
     self.tfRetries = [self makeFieldIn:guardRow label:@"Retries" value:[NSString stringWithFormat:@"%ld", (long)eng.maxRetries] kb:UIKeyboardTypeNumberPad];
     [stack addArrangedSubview:guardRow];
 
-    // Live Log Console
     UILabel *logHdr = [[UILabel alloc] init];
     logHdr.text = @"Live Telemetry Log (Documents/GrabBot_log.txt):";
     logHdr.textColor = [UIColor lightGrayColor];
@@ -1185,16 +1194,21 @@ static NSString *gb_state_name(GBFSMState st) {
 - (void)refreshStatusAndLog {
     GrabBotEngine *eng = [GrabBotEngine shared];
     NSString *cta = @"";
-    gb_find_green_cta_button(&cta);
+    BOOL onPromo = gb_is_on_promo_screen();
+    if (onPromo) {
+        gb_find_promo_bottom_apply_button(&cta);
+    } else {
+        gb_find_checkout_place_order_button(&cta);
+    }
     double price = gb_read_checkout_total_price();
-    NSString *scr = gb_is_on_promo_screen() ? @"PROMO" : (gb_is_on_checkout_screen() ? @"CHECKOUT" : @"OTHER");
+    NSString *scr = onPromo ? @"PROMO" : (gb_is_on_checkout_screen() ? @"CHECKOUT" : @"OTHER");
     GBClockSync *clk = [GBClockSync shared];
 
     BOOL isActive = (eng.state == GBFSMArmed || (eng.state >= GBFSMBackToCheckout && eng.state <= GBFSMWaitPriceDrop));
     [self.btnArm setTitle:isActive ? @"STOP / DISARM" : @"SAVE & ARM" forState:UIControlStateNormal];
     self.btnArm.backgroundColor = isActive ? [UIColor systemRedColor] : [UIColor colorWithRed:0.12 green:0.65 blue:0.35 alpha:1.0];
 
-    NSString *addrWarn = [cta containsString:@"ตรวจสอบที่อยู่"] ? @"\nWARN: กดยืนยันที่อยู่ให้เรียบร้อยก่อน 11:00!" : @"";
+    NSString *addrWarn = [cta containsString:@"ตรวจสอบที่อยู่"] ? @"\nWARN: กดยืนยันที่อยู่ก่อนเริ่ม!" : @"";
     self.statusBanner.text = [NSString stringWithFormat:
                               @"State: %@ | Screen: %@ | Price: ฿%.2f\n"
                               @"CTA: [%@] | Ping: %.0fms (Drift %+.0fms)%@",
@@ -1344,6 +1358,9 @@ static NSString *gb_state_name(GBFSMState st) {
 - (void)transitionTo:(GBFSMState)newState {
     self.state = newState;
     self.stateEnteredMs = gb_now_monotonic_ms();
+    if (newState == GBFSMVerifyApplyButton) {
+        self.tappedApplyCTA = NO;
+    }
     GBLog(@"FSM -> %@", gb_state_name(newState));
     [self updateHUDAppearance];
 }
@@ -1375,7 +1392,7 @@ static NSString *gb_state_name(GBFSMState st) {
 
     NSDateFormatter *df = [[NSDateFormatter alloc] init];
     df.dateFormat = @"HH:mm:ss.SSS";
-    GBLog(@"================ ARMED ================");
+    GBLog(@"================ ARMED (v4 Exact-ID) ================");
     GBLog(@"Fire=%@ (offset=%ldms) Mode=%ld KW='%@' Ignore='%@' MinDisc=฿%.0f MaxPrice=฿%.0f AutoOrder=%@",
           [df stringFromDate:self.fireDate], (long)self.offsetMs, (long)self.botMode,
           self.promoKeyword, self.blacklistCsv, self.minDiscount, self.maxAllowedPrice,
@@ -1392,7 +1409,7 @@ static NSString *gb_state_name(GBFSMState st) {
     self.retryCount = 0;
     self.baselinePrice = gb_read_checkout_total_price();
     [[GBLogger shared] markSessionOrigin];
-    GBLog(@"================ TEST FIRE START ================");
+    GBLog(@"================ TEST FIRE START (v4) ================");
     GBLog(@"BaselinePrice=฿%.2f Mode=%ld KW='%@' AutoOrder=%@",
           self.baselinePrice, (long)self.botMode, self.promoKeyword,
           self.autoOrderEnabled ? @"ON" : @"OFF");
@@ -1486,7 +1503,7 @@ static NSString *gb_state_name(GBFSMState st) {
                 if (res == 1) {
                     [self transitionTo:GBFSMVerifyApplyButton];
                 } else if (elapsed > 1300.0) {
-                    NSString *why = (res == 0) ? @"Promo still grey/locked" : @"Promo keyword not found";
+                    NSString *why = (res == 0) ? @"Promo still locked (no checkbox)" : @"Promo keyword not found";
                     [self retryOrAbort:why];
                 }
             }
@@ -1498,15 +1515,22 @@ static NSString *gb_state_name(GBFSMState st) {
                 [self transitionTo:GBFSMWaitPriceDrop];
                 return;
             }
-            if (elapsed > 220.0 && gb_is_on_promo_screen()) {
+            // In StackableOfferListViewController, check immediately if a bottom Apply/Confirm CTA appears
+            if (!self.tappedApplyCTA && gb_is_on_promo_screen()) {
                 NSString *ctaTxt = @"";
-                UIView *btn = gb_find_green_cta_button(&ctaTxt);
+                UIView *btn = gb_find_promo_bottom_apply_button(&ctaTxt);
                 if (btn) {
-                    GBLog(@"Promo screen bottom CTA detected ['%@'], tapping...", ctaTxt);
+                    GBLog(@"Promo bottom Apply CTA appeared ['%@'] -> Tapping immediately!", ctaTxt);
                     gb_trigger_tap_on_view(btn, @"PromoApplyCTA");
+                    self.tappedApplyCTA = YES;
+                    [self transitionTo:GBFSMWaitPriceDrop];
+                    return;
                 }
-                [self transitionTo:GBFSMWaitPriceDrop];
-            } else if (elapsed > 600.0) {
+            }
+            // If ticking checkbox applied promo live without popping, press Back after 450ms
+            if (elapsed > 450.0 && gb_is_on_promo_screen()) {
+                GBLog(@"Still on Promo after 450ms (no Apply button) -> Tapping Back to Checkout");
+                gb_tap_back_from_promo();
                 [self transitionTo:GBFSMWaitPriceDrop];
             }
             break;
@@ -1530,7 +1554,7 @@ static NSString *gb_state_name(GBFSMState st) {
 
                 if (discountOK && maxOK) {
                     NSString *ctaTitle = @"";
-                    UIView *ctaBtn = gb_find_green_cta_button(&ctaTitle);
+                    UIView *ctaBtn = gb_find_checkout_place_order_button(&ctaTitle);
                     GBLog(@"PRICE VERIFIED! Old=฿%.2f -> New=฿%.2f (Saved=฿%.2f) | CTA='%@'",
                           self.baselinePrice, curPrice, discount, ctaTitle);
 
@@ -1652,7 +1676,7 @@ static NSString *gb_state_name(GBFSMState st) {
     self.hudButton = hud;
     self.overlayWindow = win;
     [self updateHUDAppearance];
-    GBLog(@"GrabBot v3 UI ready (%.0fx%.0f)", win.bounds.size.width, win.bounds.size.height);
+    GBLog(@"GrabBot v4 (Exact-ID) ready (%.0fx%.0f)", win.bounds.size.width, win.bounds.size.height);
 }
 
 - (void)handleDrag:(UIPanGestureRecognizer *)pan {
@@ -1685,7 +1709,7 @@ static NSString *gb_state_name(GBFSMState st) {
 
 __attribute__((constructor))
 static void GrabBotBoot(void) {
-    GBLog(@"=== GrabBot v3.0 Loaded ===");
+    GBLog(@"=== GrabBot v4.0 Loaded ===");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [[GrabBotEngine shared] attachUIWithRetries:10];
     });
